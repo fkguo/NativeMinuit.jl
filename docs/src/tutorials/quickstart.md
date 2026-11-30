@@ -184,9 +184,13 @@ true
 For an invalid fit, inspect its termination reason and the objective before
 choosing a better start, additional calls or a different strategy. Loosening
 `tol` changes the stopping condition; it does not validate the uncertainty.
-`m.accurate` requires a valid fit without a forced-positive-definite covariance.
+`m.accurate` requires a valid fit with a positive-definite covariance that
+meets Minuit's covariance accuracy criterion without a forced correction.
 It is a diagnostic flag, not a test of the statistical model or global optimality.
 Symmetric errors use a local quadratic approximation; MINOS uses profile crossings.
+Each new fit clears previous MINOS intervals. Run a fresh fit after changing
+`m.errordef` before computing errors or confidence contours. Until then,
+`m.fmin`, `m.errors`, and `m.covariance` still describe the previous fit.
 
 ## Where to go next
 

@@ -163,6 +163,31 @@ using Optim   # activates NativeMinuitOptimExt
         @test m.values ≈ [4.0, 5.0] atol = 1e-5
     end
 
+    @testset "A new Optim fit clears intervals and counts all objective calls" begin
+        for method in (:neldermead, :lbfgs)
+            calls = Ref(0)
+            f = p -> begin
+                calls[] += 1
+                (p[1] - 1)^2 + (p[2] + 1)^2
+            end
+            m = Minuit(f, zeros(2))
+            migrad!(m)
+            minos!(m, 1)
+            @test haskey(m.merrors, "x0")
+            calls[] = 0
+            optim(m; method)
+            @test m.valid && isempty(m.merrors)
+            @test m.nfcn == calls[]
+            hesse!(m)
+            minos!(m, 1)
+            interval = m.merrors["x0"]
+            @test m.nfcn == calls[]
+            hesse!(m)
+            @test m.merrors["x0"] === interval
+            @test m.nfcn == calls[]
+        end
+    end
+
     @testset "error paths" begin
         f(x) = sum(abs2, x)
         # Unknown method name → helpful ArgumentError listing supported names.

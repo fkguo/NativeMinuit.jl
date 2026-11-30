@@ -191,7 +191,8 @@
         show(buf, MIME"text/plain"(), m)
         s = String(take!(buf))
         @test occursin("not yet minimized", s)
-        @test occursin("[-5.0, 5.0]", s)
+        @test occursin("Limit −", s)
+        @test occursin("Limit +", s)
 
         # After migrad — Phase 3 C1 Unicode table format
         migrad!(m)

@@ -241,16 +241,169 @@ plain(m) = (io = IOBuffer(); show(io, MIME"text/plain"(), m); String(take!(io)))
     @testset "C: validity checklist chips" begin
         checks = _D._validity_checks(mc)
         @test length(checks) == 5
-        @test all(c -> c.status in (:ok, :warn, :bad), checks)
+        @test all(c -> c.status in (:ok, :warn, :bad, :info, :unavailable), checks)
         labels = [c.label for c in checks]
         @test "Valid minimum" in labels
-        @test "EDM below goal" in labels
+        @test (label = "EDM estimate available", status = :info) in checks
         @test "Covariance accurate" in labels
         h = html(mc)
         @test occursin("Valid minimum", h)
         @test occursin("#1a7f37", h)       # green chip for a passing check
         p = plain(mc)
         @test occursin("[✓ Valid minimum]", p)
+    end
+
+    @testset "Unavailable fit diagnostics" begin
+        f(p) = (p[1] - 0.5)^2 + (p[2] - p[1] / 3)^2
+        for estimate! in (simplex, m -> scan(m, 1))
+            m = Minuit(f, [0.1, 0.1]; errors = [0.05, 0.09])
+            estimate!(m)
+            @test m.covariance === nothing
+            @test !m.accurate
+            for output in (plain(m), html(m))
+                @test occursin("Covariance unavailable", output)
+                @test occursin("EDM status unavailable", output)
+                @test occursin("edm=—", output)
+                @test !occursin("±", output)
+            end
+            @test !occursin("±", plain(m.fmin))
+            @test occursin("edm=—", repr(m.fmin.internal))
+            @test occursin("EDM status unavailable", plain(m.fmin.internal))
+        end
+
+        bad = Minuit(x -> NaN, [0.5, -0.01])
+        @test_logs (:warn, r"non-finite") migrad!(bad; iterate = 1, use_simplex = false)
+        @test isnan(bad.edm)
+        for output in (plain(bad), html(bad), plain(bad.fmin.internal))
+            @test occursin("EDM status unavailable", output)
+        end
+
+        # An analytic seed may retain finite step-derived curvature and a
+        # zero EDM even when the incumbent objective is undefined.
+        nonfinite_f(p) = p[1] == 0 ? Inf : p[1]^2
+        analytic_g(p) = [2 * p[1]]
+        analytic = Minuit(nonfinite_f, [0.0]; grad = analytic_g,
+                          strategy = 0, check_gradient = false)
+        @test_logs (:warn, r"non-finite") migrad!(analytic; iterate = 1, use_simplex = false)
+        @test analytic.covariance !== nothing && analytic.edm == 0
+        @test !analytic.valid && !analytic.accurate
+        for output in (plain(analytic), html(analytic), plain(analytic.fmin), plain(analytic.fmin.internal))
+            @test occursin("EDM status unavailable", output)
+            @test !occursin("±", output)
+        end
+        @test _D._param_row_data(analytic, 1).hesse === nothing
+    end
+
+    @testset "Covariance quality and EDM provenance" begin
+        # Reflection and contraction both fail, leaving a nonzero Simplex
+        # spread without exhausting the call budget.
+        trap(p) = p[1] == 0.0 ? 0.0 : p[1] == 1.0 ? 1.0 : 2.0
+        stopped = Minuit(trap, [0.0]; errors = [1.0])
+        simplex(stopped)
+        @test stopped.fmin.internal.above_max_edm && !stopped.fmin.internal.reached_call_limit
+        @test stopped.edm > 0 && stopped.covariance === nothing
+        @test (label = "Minimizer missed EDM/spread goal", status = :warn) in
+              _D._validity_checks(stopped)
+        for output in (plain(stopped), html(stopped), plain(stopped.fmin), plain(stopped.fmin.internal))
+            @test occursin("Minimizer missed EDM/spread goal", output)
+        end
+        @test occursin("edm=—", plain(stopped))
+
+        failed = Minuit(p -> 1.0, [0.1]; errors = [0.1])
+        scan(failed, 1; low = -0.1, high = 0.1, maxsteps = 5)
+        hesse!(failed)
+        @test failed.covariance !== nothing && failed.fmin.internal.hesse_failed
+        @test !failed.accurate && failed.edm == 0.0
+        @test _D._param_row_data(failed, 1).hesse === nothing
+        for output in (plain(failed), html(failed), plain(failed.fmin.internal))
+            @test occursin("Covariance unreliable", output)
+            @test occursin("EDM status unavailable", output)
+        end
+        @test !occursin("±", plain(failed.fmin))
+        @test occursin(r"edm:\s+—", plain(failed.fmin))
+        @test occursin(r"EDM = —", plain(failed.fmin.internal))
+
+        off_minimum = Minuit(p -> p[1]^2, [0.3]; errors = [0.1])
+        scan(off_minimum, 1; low = 0.2, high = 0.4, maxsteps = 5)
+        hesse!(off_minimum)
+        @test off_minimum.edm ≈ 0.04 atol = 1e-6
+
+        limited = Minuit(p -> (p[1] - 1)^2, [0.0]; errors = [0.1], strategy = 0)
+        migrad!(limited; maxfcn = 1, iterate = 1, use_simplex = false)
+        @test limited.fmin.internal.reached_call_limit && limited.edm > 0.5
+        for m in (off_minimum, limited)
+            @test (label = "EDM estimate available", status = :info) in _D._validity_checks(m)
+            for output in (plain(m), html(m), plain(m.fmin.internal))
+                @test occursin("EDM estimate available", output)
+                @test !occursin("Goal:", output)
+            end
+        end
+
+        singular = Minuit(p -> (p[1] + p[2])^2, zeros(2); errors = fill(0.1, 2), strategy = 2)
+        migrad!(singular; iterate = 1, use_simplex = false)
+        @test _D.is_made_pos_def(singular.fmin.internal.state.error)
+        @test occursin("Covariance forced pos-def", plain(singular.fmin.internal))
+
+        seed = Minuit(p -> p[1]^2 + p[2]^2 + 1.8 * p[1] * p[2], zeros(2);
+                      errors = fill(0.1, 2), strategy = 0)
+        migrad!(seed; iterate = 1, use_simplex = false)
+        @test abs(seed.covariance[1, 2]) < 1e-6
+        for m in (singular, seed)
+            @test m.covariance !== nothing && !m.accurate
+            for output in (plain(m), html(m))
+                @test occursin("Covariance unreliable", output)
+            end
+            @test occursin("covariance: unreliable", plain(m.fmin))
+        end
+
+        # An exact inverse-Hessian seed can overflow when converted to the
+        # covariance at a large, finite error definition.
+        overflow = migrad(CostFunction(p -> p[1]^2 / 200, 1e307), [0.0], [0.1];
+                          strategy = Strategy(0), prior_cov = [100.0;;])
+        @test is_valid(overflow) && isinf(_D.covariance(overflow)[1, 1])
+        @test occursin("Covariance unreliable", plain(overflow))
+    end
+
+    @testset "One-sided limits with no covariance" begin
+        for (target, limit, search, side, bound) in (
+            (1.0, (nothing, 0.5), (0.0, 1.0), "upper", "(-∞, 0.5]"),
+            (-1.0, (-0.5, nothing), (-1.0, 0.0), "lower", "[-0.5, ∞)"),
+        )
+            m = Minuit(p -> (p[1] - target)^2, [0.0]; name = ["bounded"],
+                       limit_bounded = limit, error = 0.0)
+            scan(m, 1; low = search[1], high = search[2])
+            @test m.covariance === nothing && m.errors[1] == 0.0
+            @test m.values[1] == copysign(0.5, target)
+            @test occursin(bound, plain(m.fmin))
+            for output in (plain(m), html(m))
+                @test occursin("close to or at its $side limit", output)
+                @test !occursin("parameters away from limits", output)
+            end
+        end
+    end
+
+    @testset "HTML MINOS copyable notation" begin
+        copied(markup) = replace(markup, r"</?(?:sup|sub)>" => "")
+        for (value, lo, hi, upper_at_limit) in (
+            (300_000.0, -111.0, 104.0, false),
+            (0.001, -0.0002, 0.0003, false),
+            (0.5, -1.0, 0.3, true),
+            (8.0, -1.0, nothing, false),
+        )
+            text = _D._format_minos_err(value, lo, hi; upper_at_limit)
+            rich = _D._format_minos_err(value, lo, hi; upper_at_limit, mode = :html)
+            @test copied(rich) == text
+        end
+        text = _D._format_value_minos(300_000.0, -110.0, 100.0)
+        rich = _D._format_value_minos(300_000.0, -110.0, 100.0; mode = :html)
+        @test copied(rich) == text
+
+        row = (value = 0.001, hesse = 0.0002, fixed = false,
+               minos_lo = -0.0002, minos_hi = 0.0003,
+               minos_lo_at_limit = false, minos_hi_at_limit = false, minos_ran = true)
+        text_cells = _D._split_cells(row)
+        @test occursin("e-", text_cells[1]) && occursin("e-", text_cells[2])
+        @test map(copied, _D._split_cells(row; mode = :html)) == text_cells
     end
 
     # ── D + sup/sub in the live HTML table after MINOS ───────────────────────
@@ -323,14 +476,83 @@ plain(m) = (io = IOBuffer(); show(io, MIME"text/plain"(), m); String(take!(io)))
         @test occursin("m\\_pi", to_latex(ml))
     end
 
+    @testset "HTML preserves parameter whitespace and header contrast" begin
+        f(p) = (p[1] + p[2] - 3)^2 + 0.001 * (p[1] - p[2] + 1)^2
+        m = Minuit(f, [0.0, 0.0]; names = ["a b", "a  b"])
+        initial = html(m)
+        migrad!(m)
+        fitted = html(m)
+        @test count("overflow-x:auto", initial) == 1
+        @test count("overflow-x:auto", fitted) == 2
+        for output in (initial, fitted)
+            for name in ("a b", "a  b")
+                cell = Regex("<td style=\"[^\"]*white-space:break-spaces[^\"]*\">$name</td>")
+                @test occursin(cell, output)
+            end
+            headers = collect(eachmatch(r"<th style=\"([^\"]+)\">([^<]+)</th>", output))
+            @test !isempty(headers)
+            @test all(h -> occursin("background:#f6f8fa;color:#24292f", h.captures[1]), headers)
+        end
+        @test occursin("strongly correlated", fitted)
+        for name in ("a b", "a  b")
+            header = Regex("<th style=\"[^\"]*white-space:break-spaces[^\"]*\">$name</th>")
+            warning = Regex("<code style=\"[^\"]*white-space:break-spaces\">$name</code>")
+            @test length(collect(eachmatch(header, fitted))) == 2
+            @test occursin(warning, fitted)
+        end
+    end
+
+    @testset "Initial parameter table" begin
+        calls = Ref(0)
+        function objective(p)
+            calls[] += 1
+            return (p[1] - 1)^2 + (p[2] - 2)^2 + p[3]^2 + p[4]^2
+        end
+        fixed_name = "质量参数<a&b"
+        m = Minuit(objective, [0.000125, 1.0, 0.75, 0.0];
+                   names = ["lower", "upper", "bounded", fixed_name],
+                   limits = [(0.0, Inf), (-Inf, 10.0), (0.7, 0.8), nothing])
+        m.errors["lower"] = 0.25
+        m.fixed[fixed_name] = true
+
+        calls_before = calls[]
+        t, h = plain(m), html(m)
+        @test m.fmin === nothing
+        @test calls[] == calls_before
+        for output in (t, h)
+            @test occursin("not yet minimized", output)
+            @test occursin("migrad!(m)", output)
+            @test occursin("initial step size", output)
+            @test !any(label -> occursin(label, output),
+                       ("fval=", "Valid minimum", "Correlation matrix", "MINOS", "⚠"))
+        end
+
+        expected = [
+            ["#", "Name", "Value", "Limit −", "Limit +", "Fixed"],
+            ["1", "lower", "0.000125 ± 0.25", "0.0", "─", ""],
+            ["2", "upper", "1.0 ± 0.1", "─", "10.0", ""],
+            ["3", "bounded", "0.75 ± 0.1", "0.7", "0.8", ""],
+            ["4", fixed_name, "0.0", "─", "─", "yes"],
+        ]
+        text_table = split(chomp(t), '\n')[2:end]
+        @test allequal(textwidth.(text_table))
+        text_rows = [strip.(split(line, '│')[2:end-1])
+                     for line in text_table if startswith(line, '│')]
+        @test text_rows == expected
+        expected[end][2] = "质量参数&lt;a&amp;b"
+        html_rows = [[cell.captures[1] for cell in eachmatch(r"<t[dh][^>]*>(.*?)</t[dh]>", row.match)]
+                     for row in eachmatch(r"<tr>.*?</tr>", h)]
+        @test html_rows == expected
+        @test endswith(h, "</table></div></div>")
+
+        migrad!(m)
+        @test occursin("fval=", plain(m)) && occursin("fval=", html(m))
+        reset(m)
+        @test (plain(m), html(m)) == (t, h)
+    end
+
     # ── Graceful degradation at every stage ──────────────────────────────────
     @testset "graceful degradation" begin
-        # Not yet minimized: both reprs render, no fit-only sections.
-        m0 = Minuit(x -> sum(abs2, x), [1.0, 2.0]; names = ["x", "y"])
-        @test occursin("not yet minimized", plain(m0))
-        @test occursin("not yet minimized", html(m0))
-        @test !occursin("Correlation matrix", html(m0))
-
         # Single free parameter: no heatmap, no correlation warning.
         m1 = Minuit(x -> (x[1] - 3.0)^2, [0.0]; names = ["p"])
         migrad!(m1)
@@ -412,6 +634,37 @@ plain(m) = (io = IOBuffer(); show(io, MIME"text/plain"(), m); String(take!(io)))
         # _corr_cell_style must not throw on a non-finite ρ.
         @test _D._corr_cell_style(NaN, false) isa String
         @test _D._corr_cell_style(Inf, false) isa String
+    end
+
+    @testset "HTML fit colors are legible" begin
+        function relative_luminance(rgb)
+            function linear(channel)
+                s = channel / 255
+                return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055)^2.4
+            end
+            r, g, b = linear.(rgb)
+            return 0.2126r + 0.7152g + 0.0722b
+        end
+
+        function contrast(rgb, fg)
+            lo, hi = minmax(relative_luminance(rgb), relative_luminance(fg))
+            return (hi + 0.05) / (lo + 0.05)
+        end
+
+        function heatmap_contrast(rho)
+            style = _D._corr_cell_style(rho, false)
+            matched = match(r"background:rgb\((\d+),(\d+),(\d+)\);color:#([0f]{3})$", style)
+            rgb = parse.(Int, matched.captures[1:3])
+            fg = matched.captures[4] == "000" ? (0, 0, 0) : (255, 255, 255)
+            return contrast(rgb, fg)
+        end
+
+        @test minimum(heatmap_contrast, range(-1.0, 1.0; length = 511)) ≥ 4.5
+        rgb(hex) = [parse(Int, hex[i:i+1]; base = 16) for i in (2, 4, 6)]
+        for status in (:ok, :warn, :bad, :unavailable)
+            fg, bg = _D._check_colors(status)
+            @test contrast(rgb(bg), rgb(fg)) ≥ 4.5
+        end
     end
 
     # ── PDG 950-999 rounding carry ───────────────────────────────────────────

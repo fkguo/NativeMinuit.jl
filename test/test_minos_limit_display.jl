@@ -11,11 +11,13 @@ using Test
 
     function merror(; upper = 0.2, lower = -0.3,
                     upper_valid = true, lower_valid = true,
+                    upper_new_min = false, lower_new_min = false,
+                    upper_fcn_limit = false, lower_fcn_limit = false,
                     upper_par_limit = false, lower_par_limit = false)
         return MinosError(
             1, min_value, upper, lower,
             upper_valid, lower_valid,
-            false, false, false, false,
+            upper_new_min, lower_new_min, upper_fcn_limit, lower_fcn_limit,
             upper_par_limit, lower_par_limit,
             17,
         )
@@ -228,6 +230,32 @@ using Test
         @test occursin("invalid", mixed_plain)
         @test occursin("boundary displacement", lowercase(sprint(
             show, MIME"text/plain"(), large_upper_limit)))
+    end
+
+    @testset "single-result HTML reports interval and termination" begin
+        for (e, interval) in ((crossing, "closed"), (upper_limit, "truncated"),
+                              (lower_limit, "truncated"), (both_limits, "truncated"),
+                              (upper_limit_lower_invalid, "truncated"),
+                              (upper_invalid, "not closed"), (zero_upper, "not closed"))
+            output = repr(MIME"text/html"(), e)
+            @test occursin("interval = $interval", output)
+        end
+
+        upper_min = merror(upper_valid = false, lower_valid = false,
+                          upper_new_min = true, lower_fcn_limit = true)
+        lower_min = merror(upper_valid = false, lower_valid = false,
+                          lower_new_min = true, upper_fcn_limit = true)
+        for (e, new_min_side, capped_side) in ((upper_min, "Upper", "Lower"),
+                                               (lower_min, "Lower", "Upper"))
+            for mime in (MIME"text/plain"(), MIME"text/html"())
+                output = repr(mime, e)
+                @test occursin("$new_min_side scan found a new minimum", output)
+                @test occursin("$capped_side scan reached call limit", output)
+                @test occursin("interval = not closed", output)
+                @test count("requested confidence crossing: not found", output) == 2
+            end
+        end
+        @test occursin("Upper scan invalid", repr(MIME"text/html"(), upper_invalid))
     end
 
     @testset "fit-table text, HTML, and LaTeX" begin

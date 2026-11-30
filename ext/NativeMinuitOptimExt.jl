@@ -151,6 +151,7 @@ function _scipy_optim(m::Minuit, optimizer = nothing;
     # explicitly. One small allocation per call — acceptable for an opt-in escape
     # hatch, not a hot path.
     f = m.fcn.f
+    objective_calls = Threads.Atomic{Int}(0)
     objective = let f = f, x0_full = x0_full, free_idx = free_idx, ntot = ntot
         function (xfree)
             T = eltype(xfree)
@@ -163,6 +164,7 @@ function _scipy_optim(m::Minuit, optimizer = nothing;
             @inbounds for (k, i) in enumerate(free_idx)
                 xfull[i] = xfree[k]
             end
+            Threads.atomic_add!(objective_calls, 1)
             return f(xfull)
         end
     end
@@ -235,13 +237,9 @@ function _scipy_optim(m::Minuit, optimizer = nothing;
 
     x_opt_free = Optim.minimizer(result)
     converged  = Optim.converged(result)
-    # `f_calls` is stable across Optim 1.9–2.1; only swallow a missing-method
-    # break (don't mask an unrelated error as "0 calls").
-    nfev       = try Int(Optim.f_calls(result)) catch err
-        err isa MethodError ? 0 : rethrow()
-    end
-
-    _writeback!(m, params, free_idx, x0_full, x_opt_free, converged, nfev)
+    # Count calls through the objective so Optim's finite-difference probes
+    # are included alongside its direct evaluations.
+    _writeback!(m, params, free_idx, x0_full, x_opt_free, converged, objective_calls[])
     return m
 end
 
@@ -281,18 +279,15 @@ function _writeback!(m::Minuit, params, free_idx::Vector{Int},
     int_errs = NativeMinuit.initial_int_errors(params_opt)
     seed = NativeMinuit.seed_state(cf_internal, int_vals, int_errs, m.strategy, m.prec)
 
-    # Surface Optim's function-evaluation count as the fmin's nfcn (the seed
-    # itself only spent ~1 + gradient calls); the converged-status flag drives
-    # `m.valid`.
-    state = MinimumState(seed.parameters, seed.error, seed.gradient, seed.edm,
-                          max(seed.nfcn, nfev))
-    fmin_int = FunctionMinimum(state, seed, cf.up; is_valid = converged)
+    fmin_int = FunctionMinimum(seed, seed, cf.up; is_valid = converged)
 
     ext_values, ext_errors_vec, ext_cov =
         NativeMinuit._internal_to_external_results(fmin_int, params_opt, cf.up)
     m.fmin = BoundedFunctionMinimum(fmin_int, params_opt, ext_values,
                                      ext_errors_vec, ext_cov, cf_internal)
-    empty!(m.minos_errors)   # any cached MINOS errors are stale at the new point
+    # Keep Optim calls alongside other FCN calls made outside the stored
+    # state so HESSE can refresh its own count independently.
+    getfield(m, :_extra_nfcn)[] = nfev
     return m
 end
 

@@ -94,6 +94,14 @@ covariance was produced.
 """
 ext_covariance(m::BoundedFunctionMinimum) = m.ext_covariance
 
+_has_covariance_estimate(m::BoundedFunctionMinimum) =
+    ext_covariance(m) !== nothing && _has_covariance_estimate(m.internal)
+
+function _covariance_is_reliable(m::BoundedFunctionMinimum)
+    cov = ext_covariance(m)
+    return cov !== nothing && _covariance_is_reliable(m.internal) && all(isfinite, cov)
+end
+
 """
     free_covariance(m::BoundedFunctionMinimum) -> Union{Nothing,Matrix{Float64}}
 
@@ -513,15 +521,26 @@ function Base.show(io::IO, ::MIME"text/plain", m::BoundedFunctionMinimum)
     println(io, "NativeMinuit BoundedFunctionMinimum")
     println(io, "  valid:   ", is_valid(m))
     println(io, "  fval:    ", fval(m))
-    println(io, "  edm:     ", edm(m))
+    edm_value = _reported_edm(m.internal)
+    println(io, "  edm:     ", edm_value === nothing ? "—" : edm_value)
+    println(io, "  edm status: ", _edm_check(m.internal).label)
     println(io, "  nfcn:    ", nfcn(m))
+    cov = if ext_covariance(m) === nothing
+        "unavailable"
+    elseif _covariance_is_reliable(m)
+        "accurate"
+    else
+        "unreliable"
+    end
+    println(io, "  covariance: ", cov)
     println(io, "  parameters (external):")
+    has_errors = _has_covariance_estimate(m)
     for ext_idx in 1:n_pars(m.params)
         par = m.params.pars[ext_idx]
         val = m.ext_values[ext_idx]
         err = m.ext_errors[ext_idx]
         fixed_tag = is_fixed(par) ? "  [FIXED]" : ""
-        bounds = if has_limits(par)
+        bounds = if has_lower_limit(par) && has_upper_limit(par)
             "  [$(par.lower), $(par.upper)]"
         elseif has_upper_limit(par)
             "  (-∞, $(par.upper)]"
@@ -530,7 +549,7 @@ function Base.show(io::IO, ::MIME"text/plain", m::BoundedFunctionMinimum)
         else
             ""
         end
-        if is_fixed(par)
+        if is_fixed(par) || !has_errors || !isfinite(err) || err <= 0
             println(io, "    [", ext_idx, "] ", par.name, " = ", val,
                     fixed_tag, bounds)
         else

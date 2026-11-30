@@ -553,6 +553,7 @@ function mncontour(m::Minuit, par1, par2;
                     kwargs...)
     m.fmin === nothing &&
         throw(ArgumentError("Call `migrad(m)` before `mncontour(m, ...)`"))
+    _check_fit_errordef(m)
     _tg = _use_threads(m, threaded_gradient)
     npts = size === nothing ? numpoints : Int(size)
     # cl wins over the legacy `sigma` alias; both default to iminuit's

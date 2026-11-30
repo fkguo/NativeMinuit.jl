@@ -152,10 +152,44 @@ function Base.show(io::IO, ::MIME"text/plain", m::FunctionMinimum)
     _show_parameter_box(io, m)
 end
 
+_has_covariance_estimate(m::FunctionMinimum) =
+    isfinite(fval(m)) && is_valid(m.state.error) && !m.hesse_failed
+
+function _covariance_is_reliable(m::FunctionMinimum)
+    _has_covariance_estimate(m) && is_valid(m) && !m.made_pos_def || return false
+    error = m.state.error
+    is_pos_def(error) && is_accurate(error) || return false
+    H = error.inv_hessian
+    factor = 2 * m.up
+    return all(axes(H, 1)) do i
+        variance = factor * H[i, i]
+        isfinite(variance) && variance > 0
+    end
+end
+
+function _reported_edm(m::FunctionMinimum)
+    value = edm(m)
+    # A covariance-less result can carry a Simplex spread or a Scan
+    # placeholder rather than a Hessian-based EDM.
+    return isfinite(value) && value >= 0 && _has_covariance_estimate(m) ? value : nothing
+end
+
+function _edm_check(m::FunctionMinimum)
+    # This flag records the solver's stopping test, which can be based on
+    # Simplex spread and can predate a later HESSE estimate.
+    if m.above_max_edm
+        return (label = "Minimizer missed EDM/spread goal", status = :warn)
+    elseif _reported_edm(m) === nothing
+        return (label = "EDM status unavailable", status = :unavailable)
+    else
+        # The absence of a failure flag does not imply a threshold check ran.
+        return (label = "EDM estimate available", status = :info)
+    end
+end
+
 # Internal: 71-char two-column box with title and status flags
 function _show_minimum_box(io::IO, m::FunctionMinimum)
     fval = m.state.parameters.fval
-    edm = m.state.edm
     nfcn = m.state.nfcn
 
     # Top border + title
@@ -168,17 +202,17 @@ function _show_minimum_box(io::IO, m::FunctionMinimum)
     rhs = _center("Nfcn = $nfcn", 35)
     println(io, "│", _ljust(lhs, 35), "│", rhs, "│")
 
-    # Row 2: EDM | (blank or strategy hint)
-    edm_str = " EDM = $(_fmt_num(edm)) (Goal: $(_fmt_num(2e-3 * m.up)))"
+    # Row 2: EDM
+    edm_check = _edm_check(m)
+    edm_value = _reported_edm(m)
+    edm_str = edm_value === nothing ? " EDM = —" : " EDM = $(_fmt_num(edm_value))"
     println(io, "│", _ljust(edm_str, 35), "│", " "^35, "│")
 
     # Status row 1
     println(io, "├", "─"^35, "┼", "─"^35, "┤")
     valid_str = m.is_valid ? "Valid Minimum" :
                 m.nonfinite_fval ? "INVALID (fval non-finite)" : "INVALID Minimum"
-    edm_status = m.above_max_edm ? "EDM ABOVE threshold (x 10)" :
-                                     "Below EDM threshold (goal x 10)"
-    println(io, "│", _center(valid_str, 35), "│", _center(edm_status, 35), "│")
+    println(io, "│", _center(valid_str, 35), "│", _center(edm_check.label, 35), "│")
 
     # Status row 2: parameter limits & call limit
     println(io, "├", "─"^35, "┼", "─"^35, "┤")
@@ -190,10 +224,20 @@ function _show_minimum_box(io::IO, m::FunctionMinimum)
 
     # Status row 3: hesse + covariance
     println(io, "├", "─"^35, "┼", "─"^35, "┤")
-    hesse_str = m.hesse_failed ? "Hesse FAILED" : "Hesse OK"
-    cov_str = has_covariance(m) ?
-        (m.made_pos_def ? "Covariance forced pos-def" : "Covariance accurate") :
+    has_cov = has_covariance(m)
+    error = m.state.error
+    hesse_failure = m.hesse_failed || (has_cov && (hesse_failed(error) || invert_failed(error)))
+    hesse_str = hesse_failure ? "Hesse FAILED" :
+                _has_covariance_estimate(m) ? "Covariance estimated" : "Hesse unavailable"
+    cov_str = if !has_cov
         "No covariance"
+    elseif m.made_pos_def || is_made_pos_def(m.state.error)
+        "Covariance forced pos-def"
+    elseif _covariance_is_reliable(m)
+        "Covariance accurate"
+    else
+        "Covariance unreliable"
+    end
     println(io, "│", _center(hesse_str, 35), "│", _center(cov_str, 35), "│")
 
     println(io, "└", "─"^35, "┴", "─"^35, "┘")
@@ -208,14 +252,13 @@ function _show_parameter_box(io::IO, m::FunctionMinimum)
     println(io, "│", _center("", 3), "│", _center("Name", 8), "│",
                  _center("Value", 15), "│", _center("Hesse Err", 15), "│")
     println(io, "├", "─"^3, "┼", "─"^8, "┼", "─"^15, "┼", "─"^15, "┤")
-    has_cov = has_covariance(m)
+    has_cov = _has_covariance_estimate(m)
     for i in 1:n
         idx = _ljust(" $i", 3)
         name = _ljust(" x$(i-1)", 8)
         val_s = _center(_fmt_num(x[i]), 15)
-        err_s = has_cov ?
-            _center(_fmt_num(sqrt(max(2 * m.up * m.state.error.inv_hessian[i, i], 0.0))), 15) :
-            _center("—", 15)
+        variance = has_cov ? 2 * m.up * m.state.error.inv_hessian[i, i] : NaN
+        err_s = _center(isfinite(variance) && variance > 0 ? _fmt_num(sqrt(variance)) : "—", 15)
         println(io, "│", idx, "│", name, "│", val_s, "│", err_s, "│")
     end
     println(io, "└", "─"^3, "┴", "─"^8, "┴", "─"^15, "┴", "─"^15, "┘")
@@ -223,7 +266,7 @@ end
 
 Base.show(io::IO, m::FunctionMinimum) =
     print(io, "FunctionMinimum(fval=", m.state.parameters.fval,
-              ", edm=", m.state.edm,
+              ", edm=", something(_reported_edm(m), "—"),
               ", nfcn=", m.state.nfcn,
               ", valid=", m.is_valid, ")")
 

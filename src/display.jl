@@ -20,6 +20,17 @@
 # call into here; everything is defined in the NativeMinuit module namespace.
 # ─────────────────────────────────────────────────────────────────────────────
 
+# Pair the fixed header background with a foreground, and keep the spacing
+# of parameter names as supplied by the user.
+const _HTML_HEADER_COLORS = "background:#f6f8fa;color:#24292f"
+const _HTML_NAME_WHITESPACE = "white-space:break-spaces"
+const _HTML_WARNING_COLORS = ("#663c00", "#fff4d6")
+
+function _open_html_table_scroll(io::IO, label)
+    print(io, "<div role=\"region\" aria-label=\"", _html_escape(label),
+          "\" tabindex=\"0\" style=\"max-width:100%;overflow-x:auto\">")
+end
+
 # ── Low-level number formatting ──────────────────────────────────────────────
 
 # Plain "%.4g" with explicit non-finite spellings (used as the graceful
@@ -173,7 +184,7 @@ excursion and `upper` the (positive) upward one in Minuit's convention;
 both are taken in magnitude here. `mode`:
 
   • `:text`  → `value +hi/−lo`            (or `(…)eN` when factored)
-  • `:html`  → `value<sup>+hi</sup><sub>−lo</sub>`
+  • `:html`  → `value <sup>+hi</sup>/<sub>−lo</sub>`
   • `:latex` → `\\num{value}^{+hi}_{-lo}`
 
 Asymmetric notation requires BOTH sides to be finite. If a side failed to
@@ -193,8 +204,8 @@ function _format_value_minos(value::Real, lower::Real, upper::Real;
     e10, vstr, estrs = _round_to_uncertainty(v, (hi, lo))
     histr, lostr = estrs
     if mode === :html
-        core = string(vstr, "<sup>+", histr, "</sup><sub>−", lostr, "</sub>")
-        return e10 == 0 ? core : string("(", core, ")×10<sup>", e10, "</sup>")
+        core = string(vstr, " <sup>+", histr, "</sup>/<sub>−", lostr, "</sub>")
+        return e10 == 0 ? core : string("(", core, ")e", e10)
     elseif mode === :latex
         core = string("\\num{", vstr, "}^{+", histr, "}_{-", lostr, "}")
         return e10 == 0 ? core : string(core, " \\times 10^{", e10, "}")
@@ -234,8 +245,8 @@ const _MINOS_INVALID = "invalid"
 
 The MINOS asymmetric error WITHOUT the central value, for the post-MINOS
 comparison layout's dedicated column: `+hi / −lo` (`:text`) or
-`<sup>+hi</sup><sub>−lo</sub>` (`:html`), with a factored `×10ⁿ` / `eⁿ`
-when the value scale calls for it. `value` only sets the rounding frame.
+`<sup>+hi</sup> / <sub>−lo</sub>` (`:html`), with a grouped exponent such
+as `(+hi / −lo)e5` when needed. `value` only sets the rounding frame.
 
 Each side is rendered **independently**: `lower` / `upper` may be `nothing`
 for a side whose crossing did not converge. A ΔFCN crossing shows its signed
@@ -292,13 +303,10 @@ function _format_minos_err(value::Real,
     else
         _MINOS_INVALID
     end
-    if mode === :html
-        core = string("<sup>", up_part, "</sup><sub>", lo_part, "</sub>")
-        return e10 == 0 ? core : string(core, "×10<sup>", e10, "</sup>")
-    else
-        core = string(up_part, " / ", lo_part)
-        return e10 == 0 ? core : string("(", core, ")e", e10)
-    end
+    core = mode === :html ?
+           string("<sup>", up_part, "</sup> / <sub>", lo_part, "</sub>") :
+           string(up_part, " / ", lo_part)
+    return e10 == 0 ? core : string("(", core, ")e", e10)
 end
 
 # Split a parameter row into separate (value, hesse, minos) cells for the
@@ -314,8 +322,7 @@ function _split_cells(r; mode::Symbol = :text)
     v = Float64(r.value)
     if r.hesse !== nothing && isfinite(r.hesse) && r.hesse > 0
         e10, vstr, estrs = _round_to_uncertainty(v, (Float64(r.hesse),))
-        suf = e10 == 0 ? "" :
-              (mode === :html ? string("×10<sup>", e10, "</sup>") : string("e", e10))
+        suf = e10 == 0 ? "" : string("e", e10)
         value_cell = string(vstr, suf)
         hesse_cell = string("± ", estrs[1], suf)
     else
@@ -344,27 +351,22 @@ function Base.show(io::IO, ::MIME"text/html", e::MinosError)
           "<strong>Minos — par x", e.par_idx - 1, "</strong>",
           "<div>value = ", _fmt_num(e.min_par_value),
           "&nbsp;&nbsp;Nfcn = ", e.nfcn,
-          "&nbsp;&nbsp;", is_valid(e) ? "Valid" : "INVALID", "</div>")
+          "&nbsp;&nbsp;", is_valid(e) ? "Valid" : "INVALID", "</div>",
+          "<div>interval = ", _minos_interval_label(e), "</div>")
     for side in (:upper, :lower)
-        label = side === :upper ? "Upper" : "Lower"
-        value = side === :upper ? e.upper : e.lower
-        sign = side === :upper ? "+" : "−"
-        status = _minos_side_status(e, side)
-        if status === :at_limit
-            print(io, "<div style=\"margin-top:0.25em\"><strong>",
-                  label, " scan reached limit</strong><br>",
-                  "&nbsp;&nbsp;boundary displacement: ", sign,
-                  _fmt_num(abs(value)), "<br>",
-                  "&nbsp;&nbsp;requested confidence crossing: not found</div>")
-        elseif status === :crossing
-            print(io, "<div style=\"margin-top:0.25em\"><strong>",
-                  label, " MINOS error:</strong> ", sign,
-                  _fmt_num(abs(value)), "</div>")
+        result = _minos_display_side(e, side)
+        print(io, "<div style=\"margin-top:0.25em\"><strong>", result.heading)
+        if result.status === :crossing
+            print(io, ":</strong> ", result.sign, _fmt_num(abs(result.value)))
         else
-            print(io, "<div style=\"margin-top:0.25em\"><strong>",
-                  label, " scan invalid</strong><br>",
-                  "&nbsp;&nbsp;requested confidence crossing: not found</div>")
+            print(io, "</strong><br>")
+            if result.status === :at_limit
+                print(io, "&nbsp;&nbsp;boundary displacement: ", result.sign,
+                      _fmt_num(abs(result.value)), "<br>")
+            end
+            print(io, "&nbsp;&nbsp;requested confidence crossing: not found")
         end
+        print(io, "</div>")
     end
     print(io, "</div>")
 end
@@ -456,7 +458,7 @@ end
 # yet, unknown ndata, a likelihood fit with errordef ≠ 1, or ndf ≤ 0).
 function _chi2_summary(m::Minuit)
     (m.fmin === nothing || m.ndata === nothing) && return nothing
-    m.fcn.up == 1.0 || return nothing
+    m.fcn.up == m.fmin.internal.up == 1.0 || return nothing
     ndf = m.ndata - n_free(m.params)
     ndf > 0 || return nothing
     chi2 = m.fval
@@ -466,23 +468,31 @@ end
 
 # ── C: validity checklist ────────────────────────────────────────────────────
 
-# One entry per health check, each `status` ∈ (:ok, :warn, :bad). A failure
+# One entry per health check. A failure
 # that merely makes errors unreliable is :warn (amber); a failure that
-# invalidates the result is :bad (red).
+# invalidates the result is :bad (red). An uncomputed check is neutral.
 function _validity_checks(m::Minuit)
     bfm = m.fmin
     bfm === nothing && return NamedTuple{(:label, :status), Tuple{String, Symbol}}[]
     internal = bfm.internal
-    cov_ok = m.accurate && !internal.made_pos_def && !internal.hesse_failed
+    same_errordef = bfm.internal.up == m.fcn.up
+    cov = if ext_covariance(bfm) === nothing || !same_errordef
+        (label = "Covariance unavailable", status = :unavailable)
+    elseif m.accurate
+        (label = "Covariance accurate", status = :ok)
+    else
+        (label = "Covariance unreliable", status = :warn)
+    end
     atlimit_ok = isempty(_at_limit_indices(m))
     atlimit_label = atlimit_ok ?
         "Best-fit parameters away from limits" :
         "Parameter(s) close to limit"
     checks = [
         (label = "Valid minimum",       status = m.is_valid ? :ok : :bad),
-        (label = "EDM below goal",      status = internal.above_max_edm ? :warn : :ok),
+        same_errordef ? _edm_check(internal) :
+                        (label = "EDM status unavailable", status = :unavailable),
         (label = "Below call limit",    status = internal.reached_call_limit ? :bad : :ok),
-        (label = "Covariance accurate", status = cov_ok ? :ok : :warn),
+        cov,
         (label = atlimit_label,          status = atlimit_ok ? :ok : :warn),
     ]
     !isempty(_minos_at_limit(m)) &&
@@ -494,8 +504,21 @@ function _validity_checks(m::Minuit)
     return checks
 end
 
-_check_glyph(s::Symbol) = s === :ok ? "✓" : s === :warn ? "⚠" : "✗"
-_check_color(s::Symbol) = s === :ok ? "#1a7f37" : s === :warn ? "#bf8700" : "#cf222e"
+function _format_edm(m::Minuit)
+    bfm = m.fmin
+    value = bfm.internal.up == m.fcn.up ? _reported_edm(bfm.internal) : nothing
+    return value === nothing ? "—" : @sprintf("%.3g", value)
+end
+
+_check_glyph(s::Symbol) = s === :ok ? "✓" : s === :warn ? "⚠" : s === :bad ? "✗" :
+                         s === :info ? "•" : "—"
+
+function _check_colors(s::Symbol)
+    s === :ok && return ("#1a7f37", "#e6ffec")
+    s === :warn && return _HTML_WARNING_COLORS
+    s === :bad && return ("#a40e26", "#ffebe9")
+    return ("#495057", "#f1f3f5")
+end
 
 function _checklist_text(m::Minuit)
     checks = _validity_checks(m)
@@ -508,10 +531,10 @@ function _render_checklist_html(io::IO, m::Minuit)
     isempty(checks) && return
     print(io, """<div style="margin:0.3em 0">""")
     for c in checks
-        color = _check_color(c.status)
+        fg, bg = _check_colors(c.status)
         print(io,
-            """<span style="display:inline-block;border:1px solid """, color,
-            """;border-radius:10px;padding:0 8px;margin:1px 3px;color:""", color,
+            """<span style="display:inline-block;border:1px solid currentColor;""",
+            "border-radius:10px;padding:0 8px;margin:1px 3px;color:", fg, ";background:", bg,
             """">""", _check_glyph(c.status), " ", _html_escape(c.label), "</span>")
     end
     print(io, "</div>")
@@ -528,6 +551,7 @@ end
 
 # Off-diagonal free-parameter pairs whose |correlation| exceeds `threshold`.
 function _strong_corr_pairs(m::Minuit; threshold::Real = 0.95)
+    _has_current_covariance(m) || return Tuple{String, String, Float64}[]
     C = matrix(m; correlation = true)
     (C === nothing || size(C, 1) < 2) && return Tuple{String, String, Float64}[]
     names = _free_param_names(m)
@@ -558,28 +582,36 @@ function _corr_cell_style(ρ::Float64, diag::Bool)
     fade = round(Int, 255 * (1 - a))
     bg = ρ >= 0 ? string("rgb(255,", fade, ",", fade, ")") :
                   string("rgb(", fade, ",", fade, ",255)")
-    fg = a > 0.6 ? "#fff" : "#000"
+    # In this palette one sRGB channel is full intensity and the other two
+    # share `fade`. Compare black and white against the background luminance.
+    channel = fade / 255
+    linear = channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055)^2.4
+    weight = ρ >= 0 ? 0.2126 : 0.0722
+    luminance = weight + (1 - weight) * linear
+    fg = (luminance + 0.05)^2 >= 0.05 * 1.05 ? "#000" : "#fff"
     return string("background:", bg, ";color:", fg)
 end
 
 function _render_heatmap_html(io::IO, m::Minuit)
+    _has_current_covariance(m) || return
     C = matrix(m; correlation = true)
     (C === nothing || size(C, 1) < 2) && return
     names = _free_param_names(m)
     n = size(C, 1)
     print(io, """<div style="margin-top:0.6em">""")
     print(io, """<div style="font-weight:bold;margin-bottom:0.2em">Correlation matrix</div>""")
+    _open_html_table_scroll(io, "Correlation matrix")
     print(io, """<table style="border-collapse:collapse;font-family:monospace;font-size:0.9em">""")
     print(io, """<tr><th style="padding:2px 6px"></th>""")
     for nm in names
-        print(io, """<th style="border:1px solid #d0d7de;padding:2px 6px;background:#f6f8fa">""",
-              _html_escape(nm), "</th>")
+        print(io, """<th style="border:1px solid #d0d7de;padding:2px 6px;""",
+              _HTML_HEADER_COLORS, ";", _HTML_NAME_WHITESPACE, "\">", _html_escape(nm), "</th>")
     end
     print(io, "</tr>")
     for i in 1:n
         print(io, "<tr>")
-        print(io, """<th style="border:1px solid #d0d7de;padding:2px 6px;background:#f6f8fa;text-align:left">""",
-              _html_escape(names[i]), "</th>")
+        print(io, """<th style="border:1px solid #d0d7de;padding:2px 6px;text-align:left;""",
+              _HTML_HEADER_COLORS, ";", _HTML_NAME_WHITESPACE, "\">", _html_escape(names[i]), "</th>")
         for j in 1:n
             ρ = C[i, j]
             print(io, """<td style="border:1px solid #d0d7de;padding:2px 6px;text-align:right;""",
@@ -587,27 +619,25 @@ function _render_heatmap_html(io::IO, m::Minuit)
         end
         print(io, "</tr>")
     end
-    print(io, "</table></div>")
+    print(io, "</table></div></div>")
 end
 
-# A parameter-name (or literal-value) reference shown inside the amber "⚠ …"
-# warning banners under the fit table. A *bare* <code> inherits the banner's
-# amber text colour but also picks up whatever background the host renderer
-# gives <code> by default; on a dark Jupyter/Pluto/VS Code theme that default
-# is a pale wash that drops the contrast until the name is barely legible
-# against the page (user report, 2026-06). Override it with a fully
-# self-contained, theme-neutral style — transparent background, amber border,
-# amber text — so the chip reads the same on light and dark backgrounds, the
-# same recipe the validity chips above the table use.
+function _open_html_warning(io::IO)
+    fg, bg = _HTML_WARNING_COLORS
+    print(io, """<div style="margin-top:0.4em;padding:0.2em 0.4em;color:""", fg,
+          ";background:", bg, "\">")
+end
+
+# Use the warning's paired colors, including when the host styles <code>.
 _warn_code_chip(s::AbstractString) = string(
-    """<code style="background:transparent;border:1px solid #bf8700;""",
-    """border-radius:4px;padding:0 0.35em;color:#bf8700">""",
-    _html_escape(s), "</code>")
+    """<code style="background:transparent;border:1px solid currentColor;""",
+    "border-radius:4px;padding:0 0.35em;color:inherit;overflow-wrap:anywhere;", _HTML_NAME_WHITESPACE,
+    "\">", _html_escape(s), "</code>")
 
 function _render_corr_warning_html(io::IO, m::Minuit)
     pairs = _strong_corr_pairs(m)
     isempty(pairs) && return
-    print(io, """<div style="color:#bf8700;margin-top:0.4em">""")
+    _open_html_warning(io)
     for (a, b, ρ) in pairs
         print(io, "⚠ ", _warn_code_chip(a), " ↔ ", _warn_code_chip(b),
               " strongly correlated (ρ = ", _fmt_rho(ρ),
@@ -658,8 +688,8 @@ function _render_minos_limit_warning_html(io::IO, m::Minuit)
              string(_warn_code_chip(nm), " (both sides)") :
              string(_warn_code_chip(nm), " (", s, " side)")
              for (nm, s) in limited]
-    print(io, """<div style="color:#bf8700;margin-top:0.4em">""",
-          "⚠ MINOS scan reached parameter limit for ", join(parts, ", "),
+    _open_html_warning(io)
+    print(io, "⚠ MINOS scan reached parameter limit for ", join(parts, ", "),
           " — requested confidence crossing not found on the affected side;",
           " interval truncated and boundary displacement is not a MINOS error.",
           "</div>")
@@ -697,9 +727,10 @@ function _render_minos_warning_text(io::IO, m::Minuit)
     isempty(failed) && return
     parts = [s == "both" ? string("`", nm, "`") : string("`", nm, "` (", s, " side)")
              for (nm, s) in failed]
-    println(io, "⚠ MINOS did not converge for ", join(parts, ", "),
-            " — failed sides are marked `invalid` in the MINOS column;",
-            " use the HESSE error for them.")
+    print(io, "⚠ MINOS did not converge for ", join(parts, ", "),
+          " — failed sides are marked `invalid` in the MINOS column.")
+    m.accurate && print(io, " Use the HESSE error for them.")
+    println(io)
 end
 
 function _render_minos_warning_html(io::IO, m::Minuit)
@@ -709,10 +740,10 @@ function _render_minos_warning_html(io::IO, m::Minuit)
              _warn_code_chip(nm) :
              string(_warn_code_chip(nm), " (", s, " side)")
              for (nm, s) in failed]
-    print(io, """<div style="color:#bf8700;margin-top:0.4em">""")
+    _open_html_warning(io)
     print(io, "⚠ MINOS did not converge for ", join(parts, ", "),
-          " — failed sides are marked ", _warn_code_chip("invalid"), " in the MINOS column;",
-          " use the HESSE error for them.")
+          " — failed sides are marked ", _warn_code_chip("invalid"), " in the MINOS column.")
+    m.accurate && print(io, " Use the HESSE error for them.")
     print(io, "</div>")
 end
 

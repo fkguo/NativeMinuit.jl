@@ -557,7 +557,7 @@ end
 
 """
     migrad!(m::Minuit; strategy=m.strategy, tol=m.tol, maxfcn=nothing,
-                       iterate=5, use_simplex=true, multistart=false,
+                       iterate=5, resume=true, use_simplex=true, multistart=false,
                        threaded_gradient=m.threaded_gradient,
                        verify_threading=m.verify_threading,
                        print_level=m.print_level) -> Minuit
@@ -608,9 +608,9 @@ default to whatever the user stored on `m` (settable via
 `m.strategy = ...`, `m.tol = ...` or the constructor kwargs).
 
 If a prior `m.fmin` exists, pass 1 starts from the previous converged
-point (iminuit-compatible implicit resume). Use `reset(m)` (or
-`migrad(m; resume=false)`) to drop the prior fit and restart from the
-constructor's initial values. The stored configuration (initial
+point (iminuit-compatible implicit resume). Pass `resume=false` to start
+from the stored configuration. MINOS intervals are cleared when the new
+fit is published. The stored configuration (initial
 values, user step sizes — `_init_params(m)`) is NEVER mutated; the
 carry-forward builds a fresh `Parameters` only for the duration of
 the inner MIGRAD call. (The public `m.params` *property* reflects the
@@ -621,6 +621,7 @@ function migrad!(m::Minuit;
                   tol::Real = m.tol,
                   maxfcn::Union{Integer,Nothing} = nothing,
                   iterate::Integer = 5,
+                  resume::Bool = true,
                   use_simplex::Bool = true,
                   multistart::Bool = false,
                   threaded_gradient::Union{Bool,Symbol} = m.threaded_gradient,
@@ -654,7 +655,7 @@ function migrad!(m::Minuit;
     # iminuit-style implicit resume: if we already converged once, carry
     # the prior ext_values forward as the new starting point. m.params
     # untouched (review BLOCKING #2 from the original `migrad!` review).
-    params_to_use = m.fmin === nothing ? _init_params(m) : _build_resume_params(m)
+    params_to_use = resume && m.fmin !== nothing ? _build_resume_params(m) : _init_params(m)
     # Calling `_migrad_into!` through the `_erased_call` barrier (here and in
     # the retry loop) is load-bearing for performance: `_migrad_into!`'s
     # inferred return type is a 2-member union of deep existential types (the
@@ -1151,6 +1152,12 @@ end
 _minos_default_maxcalls(nvar::Integer) =
     2 * (nvar + 1) * (200 + 100 * nvar + 5 * nvar * nvar)
 
+function _check_fit_errordef(m::Minuit)
+    m.fmin.internal.up == m.fcn.up ||
+        throw(ArgumentError("Call `migrad!(m)` after changing `errordef`"))
+    return nothing
+end
+
 # Internal: compute the asymmetric MinosError for ONE parameter WITHOUT
 # storing it on `m`. Shared choke point for `minos!` (which stores the
 # result), `minos_lower`, and `minos_upper`. Validates, translates the
@@ -1165,6 +1172,7 @@ function _minos_error(m::Minuit, par::Int;
                        kwargs...)
     m.fmin === nothing &&
         throw(ArgumentError("Call `migrad!(m)` before MINOS"))
+    _check_fit_errordef(m)
     # Resolve the 3-way threaded_gradient policy (`:auto` → memoized probe).
     _tg = _use_threads(m, threaded_gradient)
     # MINOS derives sigma_i = sqrt(2·up·V[i,i]) from the inverse Hessian, so
@@ -1551,6 +1559,7 @@ function contour_ellipse(m::Minuit, par_x::Integer, par_y::Integer;
                   kwargs...)
     m.fmin === nothing &&
         throw(ArgumentError("Call `migrad!(m)` before `contour_ellipse(m, ...)`"))
+    _check_fit_errordef(m)
     _tg = _use_threads(m, threaded_gradient)
     npts = bins === nothing ? Int(npoints) : Int(bins)
     cfg = _init_params(m)
@@ -1765,6 +1774,10 @@ function _fit_overlaid_params(cfg::Parameters{<:Any,IE},
         copy(cfg.name_to_ext), cfg.prec, vals, errs)
 end
 
+function _has_current_covariance(m::Minuit, fit = m.fmin)
+    return fit !== nothing && fit.internal.up == m.fcn.up && _has_covariance_estimate(fit)
+end
+
 function Base.getproperty(m::Minuit, name::Symbol)
     if name === :values
         return ParameterView(m, :values)
@@ -1825,8 +1838,8 @@ function Base.getproperty(m::Minuit, name::Symbol)
         return out
     elseif name === :accurate
         # iminuit's `m.accurate` ≡ "covariance is reliable"
-        return m.fmin === nothing ? false :
-               (is_valid(m.fmin) && !m.fmin.internal.made_pos_def)
+        fit = getfield(m, :fmin)
+        return _has_current_covariance(m, fit) && _covariance_is_reliable(fit)
     elseif name === :matrix
         # IMinuit.jl-compatible: `m.matrix` returns the external
         # covariance matrix as a `Matrix{Float64}` (free-parameter
@@ -1845,18 +1858,32 @@ function Base.getproperty(m::Minuit, name::Symbol)
     end
 end
 
+function _replace_cost_function!(m::Minuit, cf::CostFunction)
+    grad = m.cfwg
+    cf_with_gradient = if grad !== nothing && grad.f === cf.f
+        CostFunctionWithGradient(cf.f, grad.g, cf.up, cf.nfcn, grad.ngrad,
+                                 cf.n_nonfinite; check_gradient = grad.check_gradient)
+    else
+        nothing
+    end
+    setfield!(m, :fcn, cf)
+    setfield!(m, :cfwg, cf_with_gradient)
+    return cf
+end
+
 # Settable iminuit-compatible properties. Lets users tune
 # `m.strategy`, `m.tol`, `m.print_level`, `m.errordef`/`m.up`,
 # `m.values`, `m.errors`, `m.limits`, `m.fixed` between fits without
 # rebuilding the Minuit object.
 function Base.setproperty!(m::Minuit, name::Symbol, val)
     if name === :fmin
-        # A new fit result starts a fresh call count; calls attached to the
-        # previous result no longer belong to `m.nfcn`. (`migrad!` adds its
-        # retry surplus right after publishing; `hesse(m)` restores the
-        # counter around its own assignment — it refines the same fit.)
-        getfield(m, :_extra_nfcn)[] = 0
+        # A new fit owns its call count and MINOS results. Assign the result
+        # first so a rejected assignment cannot invalidate the current fit.
+        val !== nothing && val === getfield(m, :fmin) && return val
         setfield!(m, :fmin, val)
+        getfield(m, :_extra_nfcn)[] = 0
+        empty!(getfield(m, :minos_errors))
+        return val
     elseif name === :strategy
         setfield!(m, :strategy, val isa Strategy ? val : Strategy(Int(val)))
     elseif name === :tol
@@ -1869,20 +1896,19 @@ function Base.setproperty!(m::Minuit, name::Symbol, val)
         # to Int so `m.ndata = length(data)` works regardless of eltype.
         setfield!(m, :ndata, val === nothing ? nothing : Int(val))
     elseif name === :errordef || name === :up
-        # Mutates the underlying CostFunction.up — both `fcn` and (if
-        # present) `cfwg` need to be re-wrapped because `up` is stored
-        # in the struct rather than fetched on demand. Use the
-        # original `f` (and `g`) so the user's closures survive.
         new_up = Float64(val)
-        setfield!(m, :fcn, CostFunction(m.fcn.f, new_up, m.fcn.nfcn,
-                                         m.fcn.n_nonfinite))
-        if m.cfwg !== nothing
-            setfield!(m, :cfwg,
-                CostFunctionWithGradient(m.cfwg.f, m.cfwg.g, new_up,
-                                          m.cfwg.nfcn, m.cfwg.ngrad,
-                                          m.cfwg.n_nonfinite;
-                                          check_gradient = m.cfwg.check_gradient))
-        end
+        new_up == m.fcn.up && return val
+        _replace_cost_function!(m, CostFunction(m.fcn.f, new_up, m.fcn.nfcn, m.fcn.n_nonfinite))
+        empty!(getfield(m, :minos_errors))
+        return val
+    elseif name === :fcn
+        old = getfield(m, :fcn)
+        val === old && return val
+        _replace_cost_function!(m, val)
+        old.f === val.f || setfield!(m, :ndata, nothing)
+        getfield(m, :_auto_threads)[] = nothing
+        m.fmin = nothing
+        return val
     elseif name === :values
         # iminuit-style `m.values = [...]`: replaces the per-parameter
         # initial values. Routed through `set_value!` so the cache-
@@ -1946,9 +1972,7 @@ end
 # per-parameter and bulk setters land here.
 function _replace_all_params!(m::Minuit, new_pars::Vector{MinuitParameter})
     setfield!(m, :params, Parameters(new_pars, _init_params(m)))
-    setfield!(m, :fmin, nothing)
-    getfield(m, :_extra_nfcn)[] = 0
-    empty!(m.minos_errors)
+    m.fmin = nothing
     return m
 end
 
@@ -2327,8 +2351,8 @@ accepted for IMinuit.jl interface parity:
 
   - `ncall::Union{Integer,Nothing}` ≡ `maxfcn` cap (default uses
     NativeMinuit's `200 + 100·n + 5·n²` formula).
-  - `resume::Bool=true` — if `false`, reset `m.fmin` and `m.minos_errors`
-    before running (matches iminuit's `resume` argument).
+  - `resume::Bool=true` — if `false`, start from the stored configuration.
+    The previous fit is replaced once a new result is available.
   - `precision::Union{Real,Nothing}` — override the `MachinePrecision`
     `eps` value (rarely used).
 
@@ -2353,17 +2377,16 @@ function migrad(m::Minuit;
                  iterate::Integer = 5,
                  use_simplex::Bool = true,
                  multistart::Bool = false)
-    if !resume
-        # Equivalent to IMinuit.jl `reset(m)`: drop any prior fmin/minos.
-        m.fmin = nothing
-        empty!(m.minos_errors)
-    end
-    if precision !== nothing
-        m.prec = MachinePrecision(Float64(precision))
-    end
-    return migrad!(m; strategy = strategy, tol = tol, maxfcn = ncall,
-                       iterate = iterate, use_simplex = use_simplex,
+    old_precision = m.prec
+    precision === nothing || (m.prec = MachinePrecision(Float64(precision)))
+    try
+        return migrad!(m; strategy = strategy, tol = tol, maxfcn = ncall,
+                       iterate = iterate, resume = resume, use_simplex = use_simplex,
                        multistart = multistart)
+    catch
+        precision === nothing || (m.prec = old_precision)
+        rethrow()
+    end
 end
 
 """
@@ -2401,6 +2424,7 @@ function hesse(m::Minuit; strategy::Union{Strategy,Integer} = m.strategy,
                            print_level::Integer = m.print_level)
     m.fmin === nothing &&
         throw(ArgumentError("Call `migrad(m)` before `hesse(m)`"))
+    _check_fit_errordef(m)
     # Accept a bare Integer strategy for parity with `Minuit(...)`.
     strategy = strategy isa Strategy ? strategy : Strategy(Int(strategy))
     bfm = m.fmin
@@ -2460,14 +2484,12 @@ function hesse(m::Minuit; strategy::Union{Strategy,Integer} = m.strategy,
         NativeMinuit._internal_to_external_results(new_fmin_int, bfm.params,
                                                 bfm.internal.up)
 
-    # HESSE refines the same fit: keep the retry / MINOS calls already spent
-    # on it in `m.nfcn` (the `:fmin` setter zeroes the counter for a NEW fit).
-    minos_calls = getfield(m, :_extra_nfcn)[]
-    m.fmin = BoundedFunctionMinimum(
+    # HESSE refines the same minimum. The existing MINOS intervals and retry
+    # and MINOS calls still belong to this fit.
+    setfield!(m, :fmin, BoundedFunctionMinimum(
         new_fmin_int, bfm.params, ext_values, ext_errors_vec, ext_cov_mat,
         bfm.internal_cf,
-    )
-    getfield(m, :_extra_nfcn)[] = minos_calls
+    ))
     return m
 end
 
@@ -2573,7 +2595,6 @@ iminuit's `reset()`, which restores the pristine constructor state,
 """
 function Base.reset(m::Minuit)
     m.fmin = nothing
-    empty!(m.minos_errors)
     return m
 end
 
@@ -2606,29 +2627,30 @@ when it's true the Hesse/MINOS error is suspect because the sin/sqrt
 transform's Jacobian collapses near the boundary, and the 1σ
 contour gets cut off by the limit.
 
-If the Hesse error is zero or NaN (e.g., before HESSE has converged),
-falls back to `0.01 × |range|` so the detector still flags clearly
-saturated parameters.
+Without a usable Hesse error, the threshold is 1% of the bound range for
+a two-sided bound or 1% of `max(1, abs(value))` for a one-sided bound.
 """
 function _at_limit_indices(m::Minuit; n_sigma::Real = 1.0)
     out = Int[]
-    m.fmin === nothing && return out
+    fit = m.fmin
+    fit === nothing && return out
+    has_covariance = _has_current_covariance(m, fit)
     @inbounds for (i, p) in enumerate(m.params.pars)
         is_fixed(p) && continue
+        lower = has_lower_limit(p)
+        upper = has_upper_limit(p)
+        (lower || upper) || continue
         v = m.values[i]
         e = m.errors[i]
-        # Use 1σ if available, else fall back to 1% of the bound range.
-        δ = if isfinite(e) && e > 0
+        δ = if has_covariance && isfinite(e) && e > 0
             n_sigma * e
-        elseif has_limits(p)
+        elseif lower && upper
             0.01 * (p.upper - p.lower)
         else
             0.01 * max(1.0, abs(v))
         end
-        hit_lower = (has_limits(p) || has_lower_limit(p)) &&
-                    (v - p.lower) < δ
-        hit_upper = (has_limits(p) || has_upper_limit(p)) &&
-                    (p.upper - v) < δ
+        hit_lower = lower && (v - p.lower) < δ
+        hit_upper = upper && (p.upper - v) < δ
         (hit_lower || hit_upper) && push!(out, i)
     end
     return out
@@ -2640,6 +2662,16 @@ end
 _fmt_cell(::Nothing) = "─"
 _fmt_cell(x::Float64) = isnan(x) ? "─" : (@sprintf "%.4g" x)
 _fmt_cell(x::Real) = _fmt_cell(Float64(x))
+
+# Retain each configured number's precision independently of the step size.
+_fmt_initial_cell(x::Real) = string(x)
+_fmt_initial_cell(::Nothing) = _fmt_cell(nothing)
+
+function _initial_value_cell(r)
+    # The row's symmetric-error field carries the initial step before a fit.
+    r.hesse === nothing && return string(r.value)
+    return string(r.value, " ± ", r.hesse)
+end
 
 # Per-parameter row tuple for the table. Shared by text/plain and HTML
 # renderers (Phase 3 C1 (b) + (c)).
@@ -2654,7 +2686,9 @@ function _param_row_data(m::Minuit, ps::Parameters, i::Int)
     p = ps.pars[i]
     fixed = is_fixed(p)
     value = m.values[i]
-    hesse_err = fixed ? nothing : m.errors[i]
+    fit = m.fmin
+    has_error = fit === nothing || _has_current_covariance(m, fit)
+    hesse_err = !fixed && has_error ? m.errors[i] : nothing
     minos_lo = nothing
     minos_hi = nothing
     minos_lo_at_limit = false
@@ -2689,48 +2723,29 @@ end
 # ─────────────────────────────────────────────────────────────────────────────
 
 function Base.show(io::IO, ::MIME"text/plain", m::Minuit)
-    if m.fmin === nothing
-        println(io, "NativeMinuit.Minuit  ── not yet minimized; call `migrad(m)` ──")
-        println(io, "  parameters (initial):")
-        for (i, p) in enumerate(m.params.pars)
-            fixed_tag = is_fixed(p) ? "  [FIXED]" : ""
-            bounds = if has_limits(p)
-                "  [$(p.lower), $(p.upper)]"
-            elseif has_upper_limit(p)
-                "  (-∞, $(p.upper)]"
-            elseif has_lower_limit(p)
-                "  [$(p.lower), ∞)"
-            else
-                ""
-            end
-            println(io, "    [", i, "] ", p.name, " = ", p.value,
-                    " ± ", p.error, fixed_tag, bounds)
+    has_fit = m.fmin !== nothing
+    if has_fit
+        @printf(io, "NativeMinuit.Minuit  fval=%.6g  edm=%s  nfcn=%d\n",
+                m.fval, _format_edm(m), m.nfcn)
+        chi = _chi2_summary(m)
+        if chi !== nothing
+            @printf(io, "χ²/ndf = %.4g/%d = %.3g  (p = %.3g)\n",
+                    chi.chi2, chi.ndf, chi.ratio, chi.p)
         end
-        return
+        println(io, _checklist_text(m))
+    else
+        println(io, "NativeMinuit.Minuit  (not yet minimized)  Call `migrad!(m)`. ",
+                "± denotes the initial step size.")
     end
 
-    # Header line
-    @printf(io, "NativeMinuit.Minuit  fval=%.6g  edm=%.3g  nfcn=%d\n",
-            m.fval, m.edm, m.nfcn)
-    chi = _chi2_summary(m)
-    if chi !== nothing
-        @printf(io, "χ²/ndf = %.4g/%d = %.3g  (p = %.3g)\n",
-                chi.chi2, chi.ndf, chi.ratio, chi.p)
-    end
-    # Validity checklist (replaces the old single status string).
-    println(io, _checklist_text(m))
-
-    # Build rows + compute column widths. Before MINOS, the Value column
-    # merges the central value with its symmetric Hesse uncertainty (compact
-    # layout). After MINOS (`!isempty(m.minos_errors)`) the table widens into
-    # the iminuit-style comparison view — separate Value, Hesse and MINOS
-    # columns — so the asymmetric MINOS error sits next to its Hesse
-    # counterpart and a non-converged MINOS shows as "—".
+    # The compact table pairs values with initial steps or symmetric Hesse
+    # errors. After MINOS, Value, Hesse and MINOS have separate columns.
     # §3.3 named hoist: one fit-overlaid `Parameters` build for the whole
     # table + warning loop, instead of one per parameter.
     ps = m.params
     rows = [_param_row_data(m, ps, i) for i in 1:n_pars(ps)]
-    has_minos = !isempty(m.minos_errors)
+    has_minos = has_fit && !isempty(m.minos_errors)
+    format_limit = has_fit ? _fmt_cell : _fmt_initial_cell
     if has_minos
         headers = ["#", "Name", "Value", "Hesse", "MINOS", "Limit −", "Limit +", "Fixed"]
         cells = [begin
@@ -2743,13 +2758,16 @@ function Base.show(io::IO, ::MIME"text/plain", m::Minuit)
         cells = [[
             string(r.idx),
             r.name,
-            _value_cell(r; mode = :text),
-            _fmt_cell(r.limit_lo),
-            _fmt_cell(r.limit_hi),
+            has_fit ? _value_cell(r; mode = :text) : _initial_value_cell(r),
+            format_limit(r.limit_lo),
+            format_limit(r.limit_hi),
             r.fixed ? "yes" : "",
         ] for r in rows]
     end
-    widths = [maximum(length(c) for c in [headers[k]; [row[k] for row in cells]])
+    # The initial table measures terminal columns. The fitted table retains
+    # its established character-count convention.
+    cell_width = has_fit ? length : textwidth
+    widths = [maximum(cell_width(c) for c in [headers[k]; [row[k] for row in cells]])
               for k in 1:length(headers)]
     pad = w -> w + 2
 
@@ -2771,6 +2789,8 @@ function Base.show(io::IO, ::MIME"text/plain", m::Minuit)
         println(io, row_str(row))
     end
     println(io, bottom)
+
+    has_fit || return
 
     # Best-fit proximity warnings. These describe the fitted parameter value,
     # not whether a subsequent MINOS profile scan reached a limit.
@@ -2829,36 +2849,34 @@ function _html_escape(s::AbstractString)
 end
 
 function Base.show(io::IO, ::MIME"text/html", m::Minuit)
-    if m.fmin === nothing
-        print(io, "<div><strong>NativeMinuit.Minuit</strong> ",
-              "(not yet minimized; call <code>migrad(m)</code>)</div>")
-        return
+    print(io, """<div style="font-family:monospace;font-size:0.95em">""")
+    has_fit = m.fmin !== nothing
+    if has_fit
+        @printf(io,
+            """<strong>NativeMinuit.Minuit</strong>  fval=%.6g  edm=%s  nfcn=%d<br>""",
+            m.fval, _format_edm(m), m.nfcn)
+        chi = _chi2_summary(m)
+        if chi !== nothing
+            @printf(io, """χ²/ndf = %.4g/%d = %.3g&nbsp;&nbsp;(p = %.3g)<br>""",
+                    chi.chi2, chi.ndf, chi.ratio, chi.p)
+        end
+        _render_checklist_html(io, m)
+    else
+        print(io, "<strong>NativeMinuit.Minuit</strong>  (not yet minimized)  ",
+              "Call <code>migrad!(m)</code>. ± denotes the initial step size.")
     end
 
-    @printf(io, """<div style="font-family:monospace;font-size:0.95em">""")
-    @printf(io,
-        """<strong>NativeMinuit.Minuit</strong>  fval=%.6g  edm=%.3g  nfcn=%d<br>""",
-        m.fval, m.edm, m.nfcn)
-    chi = _chi2_summary(m)
-    if chi !== nothing
-        @printf(io, """χ²/ndf = %.4g/%d = %.3g&nbsp;&nbsp;(p = %.3g)<br>""",
-                chi.chi2, chi.ndf, chi.ratio, chi.p)
-    end
-    # Validity checklist chips (replaces the old single status badge).
-    _render_checklist_html(io, m)
-
-    # Parameter table. Before MINOS the Value column merges the central value
-    # with its symmetric Hesse error; after MINOS the table widens into the
-    # iminuit-style comparison view (separate Value / Hesse / MINOS columns).
-    has_minos = !isempty(m.minos_errors)
+    has_minos = has_fit && !isempty(m.minos_errors)
+    format_limit = has_fit ? _fmt_cell : _fmt_initial_cell
     headers = has_minos ?
         ["#", "Name", "Value", "Hesse", "MINOS", "Limit −", "Limit +", "Fixed"] :
         ["#", "Name", "Value", "Limit −", "Limit +", "Fixed"]
+    _open_html_table_scroll(io, "Parameters")
     print(io, """<table style="border-collapse:collapse;margin-top:0.3em">""")
     print(io, "<thead><tr>")
     for h in headers
-        print(io, """<th style="border:1px solid #d0d7de;padding:2px 8px;background:#f6f8fa">""",
-              h, "</th>")
+        print(io, """<th style="border:1px solid #d0d7de;padding:2px 8px;""",
+              _HTML_HEADER_COLORS, "\">", h, "</th>")
     end
     print(io, "</tr></thead><tbody>")
     # §3.3 named hoist: one fit-overlaid `Parameters` build for the whole
@@ -2877,23 +2895,27 @@ function Base.show(io::IO, ::MIME"text/html", m::Minuit)
             [string(r.idx), _html_escape(r.name), vc, hc, mc,
              _fmt_cell(r.limit_lo), _fmt_cell(r.limit_hi), r.fixed ? "yes" : ""]
         else
-            [string(r.idx), _html_escape(r.name), _value_cell(r; mode = :html),
-             _fmt_cell(r.limit_lo), _fmt_cell(r.limit_hi), r.fixed ? "yes" : ""]
+            value = has_fit ? _value_cell(r; mode = :html) : _initial_value_cell(r)
+            [string(r.idx), _html_escape(r.name), value,
+             format_limit(r.limit_lo), format_limit(r.limit_hi), r.fixed ? "yes" : ""]
         end
         print(io, "<tr>")
-        for c in cells
-            print(io, """<td style="border:1px solid #d0d7de;padding:2px 8px">""",
-                  c, "</td>")
+        for (header, c) in zip(headers, cells)
+            print(io, """<td style="border:1px solid #d0d7de;padding:2px 8px""")
+            header == "Name" && print(io, ";", _HTML_NAME_WHITESPACE)
+            print(io, "\">", c, "</td>")
         end
         print(io, "</tr>")
     end
-    print(io, "</tbody></table>")
+    print(io, "</tbody></table></div>")
+
+    has_fit || return print(io, "</div>")
 
     # Best-fit proximity warnings. These describe the fitted parameter value,
     # not whether a subsequent MINOS profile scan reached a limit.
     al = _at_limit_indices(m)
     if !isempty(al)
-        print(io, """<div style="color:#bf8700;margin-top:0.5em">""")
+        _open_html_warning(io)
         for i in al
             p = ps.pars[i]
             v = m.values[i]

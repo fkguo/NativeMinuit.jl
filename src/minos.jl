@@ -597,30 +597,45 @@ function _minos_box_displacement(x::Real)
     return textwidth(displacement) <= 18 ? displacement : @sprintf("%.6g", abs(x))
 end
 
-function _minos_plain_side_lines(e::MinosError, side::Symbol)
-    label = side === :upper ? "Upper" : "Lower"
-    value = side === :upper ? e.upper : e.lower
-    sign = side === :upper ? "+" : "−"
-    status = _minos_side_status(e, side)
-    new_min = side === :upper ? e.upper_new_min : e.lower_new_min
-    fcn_limit = side === :upper ? e.upper_fcn_limit : e.lower_fcn_limit
+function _minos_display_side(e::MinosError, side::Symbol)
+    crossing_status = _minos_side_status(e, side)
+    upper = side === :upper
+    label = upper ? "Upper" : "Lower"
+    value = upper ? e.upper : e.lower
+    sign = upper ? "+" : "−"
+    new_min = upper ? e.upper_new_min : e.lower_new_min
+    fcn_limit = upper ? e.upper_fcn_limit : e.lower_fcn_limit
+    status, description = if new_min
+        :new_min, "scan found a new minimum"
+    elseif crossing_status === :at_limit
+        :at_limit, "scan reached limit"
+    elseif fcn_limit
+        :call_limit, "scan reached call limit"
+    elseif crossing_status === :crossing
+        :crossing, "MINOS error"
+    else
+        :invalid, "scan invalid"
+    end
+    return (; label, status, heading = "$label $description", sign, value)
+end
 
-    if new_min
-        return [" $label scan found a new minimum",
-                "   requested confidence crossing: not found"]
-    elseif status === :at_limit
+function _minos_interval_label(e::MinosError)
+    has_closed_interval(e) && return "closed"
+    return e.upper_par_limit || e.lower_par_limit ? "truncated" : "not closed"
+end
+
+function _minos_plain_side_lines(e::MinosError, side::Symbol)
+    result = _minos_display_side(e, side)
+    if result.status === :at_limit
         return [
-            " $label scan reached limit",
-            "   boundary displacement: $sign$(_minos_box_displacement(value))",
+            " $(result.heading)",
+            "   boundary displacement: $(result.sign)$(_minos_box_displacement(result.value))",
             "   requested confidence crossing: not found",
         ]
-    elseif fcn_limit
-        return [" $label scan reached call limit",
-                "   requested confidence crossing: not found"]
-    elseif status === :crossing
-        return [" $label: OK — MINOS error $sign$(_fmt_num(abs(value)))"]
+    elseif result.status === :crossing
+        return [" $(result.label): OK — MINOS error $(result.sign)$(_fmt_num(abs(result.value)))"]
     else
-        return [" $label scan invalid",
+        return [" $(result.heading)",
                 "   requested confidence crossing: not found"]
     end
 end
@@ -636,12 +651,11 @@ function Base.show(io::IO, ::MIME"text/plain", e::MinosError)
     nfcn_str = _center("Nfcn = $(e.nfcn)", 35)
     println(io, "│", _ljust(val_str, 35), "│", nfcn_str, "│")
     println(io, "├", "─"^35, "┼", "─"^35, "┤")
-    if has_closed_interval(e)
+    interval = _minos_interval_label(e)
+    if interval == "closed"
         err_str = " error = +$(_fmt_num(e.upper))  −$(_fmt_num(-e.lower))"
-    elseif e.upper_par_limit || e.lower_par_limit
-        err_str = " interval = truncated"
     else
-        err_str = " interval = not closed"
+        err_str = " interval = $interval"
     end
     valid_str = is_valid(e) ? "Valid" : "INVALID"
     println(io, "│", _ljust(err_str, 35), "│", _center(valid_str, 35), "│")

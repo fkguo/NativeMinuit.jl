@@ -49,6 +49,63 @@
         @test isempty(m.minos_errors)
     end
 
+    @testset "MINOS belongs to the current fit and error definition" begin
+        for publish! in (migrad!, simplex, m -> scan(m, 1))
+            m = quad2()
+            migrad!(m)
+            minos!(m, 1)
+            @test haskey(m.minos_errors, 1)
+            publish!(m)
+            @test m.fmin !== nothing
+            @test isempty(m.merrors)
+        end
+
+        m = quad2()
+        migrad!(m)
+        minos!(m, 1)
+        old = m.merrors["x0"]
+        fit, precision = m.fmin, m.prec
+        calls = m.nfcn
+        @test_throws ArgumentError migrad!(m; iterate = 0)
+        @test_throws ArgumentError migrad(m; resume = false, iterate = 0, precision = 1e-8)
+        @test m.fmin === fit && m.prec === precision
+        m.fmin = fit
+        @test m.merrors["x0"] === old && m.nfcn == calls
+        m.errordef = 1.0
+        @test m.merrors["x0"] === old
+        hesse!(m)
+        @test m.merrors["x0"] === old && m.nfcn > calls
+        m.up = 4.0
+        @test isempty(m.merrors)
+        @test_throws ArgumentError minos!(m, 1)
+        @test_throws ArgumentError hesse!(m)
+        @test_throws ArgumentError contour_ellipse(m, 1, 2)
+        @test_throws ArgumentError mncontour(m, 1, 2)
+        @test !m.accurate && !occursin("±", repr(MIME"text/plain"(), m))
+        migrad(m; resume = false)
+        @test isempty(m.merrors)
+        minos!(m, 1)
+        @test m.merrors["x0"].upper ≈ 2 * old.upper atol = 1e-5
+    end
+
+    @testset "Replacing the objective invalidates its fit and gradient" begin
+        f(p) = (p[1] - 1)^2 + (p[2] + 1)^2
+        g(p) = [2 * (p[1] - 1), 2 * (p[2] + 1)]
+        new_f(p) = 4 * f(p)
+        m = Minuit(f, zeros(2); grad = g)
+        m.ndata = 10
+        migrad!(m)
+        minos!(m, 1)
+        old = m.merrors["x0"]
+        @test m.cfwg !== nothing
+        m.fcn = CostFunction(new_f)
+        @test m.fmin === nothing && isempty(m.merrors)
+        @test m.cfwg === nothing && m.ndata === nothing
+        migrad!(m)
+        minos!(m, 1)
+        @test m.merrors["x0"].upper ≈ old.upper / 2 atol = 1e-5
+    end
+
     @testset "release! also drops fmin / minos_errors" begin
         m = quad2()
         fix!(m, 1)
