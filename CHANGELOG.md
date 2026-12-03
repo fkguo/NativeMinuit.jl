@@ -5,6 +5,29 @@ and [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.8.1] — 2026-12-03
+
+### Fixed
+
+- Show starting parameter values, step sizes, limits, and fixed status before
+  minimization in plain text and HTML
+  ([#57](https://github.com/fkguo/NativeMinuit.jl/issues/57)).
+- Show MINOS termination reasons and interval status in HTML. Preserve
+  parameter-name whitespace and copyable MINOS notation, improve contrast, and
+  let wide tables scroll horizontally.
+- Clear cached MINOS intervals when publishing a new fit. Preserve intervals
+  when HESSE refreshes the covariance at the same point, and count objective
+  evaluations through Optim, MINOS, and HESSE.
+- Distinguish unavailable covariance and estimated distance to minimum (EDM)
+  from usable results. Suppress fallback errors when a fit has no usable
+  covariance, and label one-sided parameter limits correctly.
+
+### Changed
+
+- Store the private MIGRAD Davidon workspace as a packed upper triangle while
+  retaining the existing dense rank-update order
+  ([#56](https://github.com/fkguo/NativeMinuit.jl/pull/56)).
+
 ## [0.8.0]
 
 ### Fixed
